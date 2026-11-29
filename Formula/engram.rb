@@ -7,13 +7,7 @@ class Engram < Formula
   license "MIT"
   # Revision 1 builds with agent-crystal and ships bottles, so `brew upgrade` replaces
   # a copy built with homebrew-core crystal.
-  revision 2
-
-  bottle do
-    root_url "https://github.com/crimson-knight/homebrew-tap/releases/download/engram-0.2.0_2"
-    rebuild 1
-    sha256 cellar: :any, arm64_tahoe: "f4b785cd3048673dedff74862fc2bae5e2797dec4a0942f04d245c3a73105712"
-  end
+  revision 3
 
   # Built with the AgentC compiler. The binary links no part of it (the collector
   # is static), so the compiler is needed only to build.
@@ -40,12 +34,26 @@ class Engram < Formula
     # Crystal programs trust $PWD for Dir.current; Homebrew can keep a caller's $PWD it may not read.
     ENV["PWD"] = buildpath.to_s
     ENV["CRYSTAL_CACHE_DIR"] = (buildpath/".crystal-cache").to_s
+    # A bottle runs on every machine of its architecture, so a bottle build targets the
+    # baseline CPU: crystal-alpha otherwise tunes code for the build machine
+    # (crimson-knight/crystal#125). Beryl still picks faster paths at run time.
+    ENV["CRYSTAL_OPTS"] = "--mcpu #{bottle_baseline_cpu}" if build.bottle?
     (buildpath/"lib/db").install resource("db")
     (buildpath/"lib/sqlite3").install resource("sqlite3")
 
     compiler = formula_opt_bin("crimson-knight/agent-crystal/agent-crystal")/"crystal-alpha"
     system compiler, "build", "src/engram.cr", "-o", "engram", "--release"
     bin.install "engram"
+  end
+
+  def bottle_baseline_cpu
+    if OS.mac?
+      "apple-m1"
+    elsif Hardware::CPU.arm?
+      "generic"
+    else
+      "x86-64"
+    end
   end
 
   test do
