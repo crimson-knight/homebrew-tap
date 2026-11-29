@@ -20,6 +20,10 @@ class ShardsAlpha < Formula
 
   def install
     ENV["CRYSTAL_CACHE_DIR"] = (buildpath/".crystal-cache").to_s
+    # A bottle runs on every machine of its architecture, so a bottle build targets the
+    # baseline CPU: crystal-alpha otherwise tunes code for the build machine
+    # (crimson-knight/crystal#125). Beryl still picks faster paths at run time.
+    ENV["CRYSTAL_OPTS"] = "--mcpu #{bottle_baseline_cpu}" if build.bottle?
     compiler = Formula["crimson-knight/agent-crystal/agent-crystal"].opt_bin/"acrystal"
     system compiler, "run", "scripts/verify_vendored_dependencies.cr"
     system "make", "bin/shards-alpha", "release=1", "CRYSTAL=#{compiler}",
@@ -32,6 +36,16 @@ class ShardsAlpha < Formula
       exec "#{libexec}/shards-alpha" "$@"
     SH
     (bin/"shards-alpha").chmod 0755
+  end
+
+  def bottle_baseline_cpu
+    if OS.mac?
+      "apple-m1"
+    elsif Hardware::CPU.arm?
+      "generic"
+    else
+      "x86-64"
+    end
   end
 
   test do

@@ -103,6 +103,22 @@ jobs:
       - name: Formula test
         run: brew test "$FORMULA"
 
+      # The bottle pours on every Apple silicon Mac, so outside code that checks the
+      # processor first, no instruction may need a core newer than the M1
+      # (scripts/check_cpu_floor.rb). The dispatched functions are read from the
+      # compiler's standard library and the formula's own source.
+      - name: Prove the bottle runs on Apple M1
+        run: |
+          SOURCE="$RUNNER_TEMP/source"
+          mkdir -p "$SOURCE"
+          brew fetch --quiet --build-from-source "$FORMULA"
+          tar -xzf "$(brew --cache --build-from-source "$FORMULA")" -C "$SOURCE"
+          STANDARD_LIBRARY="$(brew --prefix "$COMPILER")/share/agent-crystal/src/crystal"
+          ruby scripts/list_dispatched_functions.rb "$STANDARD_LIBRARY/vendor/beryl" "$STANDARD_LIBRARY/big_num" "$SOURCE" \
+            > "$RUNNER_TEMP/dispatched_functions.txt"
+          KEG="$(brew --cellar "$FORMULA")/$(brew list --versions "$FORMULA" | cut -d" " -f2)"
+          ruby scripts/check_cpu_floor.rb --floor apple-m1 --dispatched "$RUNNER_TEMP/dispatched_functions.txt" "$KEG"/bin/*
+
       - name: Keep the bottle
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

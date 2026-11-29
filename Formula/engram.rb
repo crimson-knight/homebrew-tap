@@ -7,13 +7,7 @@ class Engram < Formula
   license "MIT"
   # Revision 1 builds with agent-crystal and ships bottles, so `brew upgrade` replaces
   # a copy built with homebrew-core crystal.
-  revision 2
-
-  bottle do
-    root_url "https://github.com/crimson-knight/homebrew-tap/releases/download/engram-0.2.0_2"
-    rebuild 1
-    sha256 cellar: :any, arm64_tahoe: "f4b785cd3048673dedff74862fc2bae5e2797dec4a0942f04d245c3a73105712"
-  end
+  revision 3
 
   # Built with the AgentC compiler. The binary links no part of it (the collector
   # is static), so the compiler is needed only to build.
