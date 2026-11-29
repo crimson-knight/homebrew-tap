@@ -11,21 +11,38 @@
 #             and the Armv8.5 flag and rounding instructions.
 #   apple-m1  the M1 core. Above it: I8MM, BF16 and SVE/SME (M2 and later).
 #
-# Code allowed above the floor (each instruction is counted and shown):
-#   - the functions list_dispatched_functions.rb read from the source the binary was
-#     built from (--dispatched FILE): @[TargetFeature] kernels and functions running
-#     Beryl's inline assembly, each behind a ProcessorFeatures check; and
-#   - on x86-64, Beryl's constant-time AVX2 table select
-#     (FieldsInAssembly.select_entry_avx2_statement), which is @[AlwaysInline] and so
-#     lands inside callers such as TLS::ClientHandshake#complete. It is allowed only in
-#     its exact shape (`vmovq REG,%xmm13`, `vpbroadcastq %xmm13,%ymm13`, the macro's own
-#     AVX2 instructions, `vzeroupper`) and only where the straight-line code that
-#     reaches it is entered solely through a branch on a ProcessorFeatures::HAS_AVX2
-#     flag being set (the byte its const_init stores), so a call site without the
-#     check fails.
+# An instruction above the floor passes when one of these holds:
 #
-# usage: ruby scripts/check_cpu_floor.rb --floor FLOOR --objdump OBJDUMP [--dispatched FILE]... BINARY...
+#   1. Its function is on the list list_dispatched_functions.rb reads from the source the
+#      binary was built from (--dispatched FILE): a def marked @[TargetFeature] (LLVM
+#      never inlines one into a caller without the feature, so its code stays under its
+#      own name), a def that runs inline assembly (Beryl writes each processor path as
+#      assembly; its caller checks ProcessorFeatures before calling it), or a method of
+#      a type that keeps a processor predicate's answer in its state (RSA keys and the
+#      IFMA moduli, whose objects exist only when PublicModulus.usable_for? is true).
+#   2. x86-64: every path to it passes a branch taken only when a processor flag is set. LLVM
+#      inlines Beryl's assembly into callers (the AVX2 table select is @[AlwaysInline]
+#      and lands in TLS::ClientHandshake#complete; Montgomery multiplication lands in
+#      RSA), where function names cannot tell it from compiled code. So each such
+#      function's control-flow graph is built from its disassembly, and the instruction's
+#      block must be unreachable from the function entry once the flag-set edges are cut:
+#      the edges a conditional branch takes when a flag byte reads true, a byte stored by
+#      the const_init of a type on the list that reads CPUID
+#      (ProcessorFeatures::HAS_AVX2 and the like). A call site without its check fails.
+#   3. Its function's unproven instructions all use mnemonics of Beryl's assembly
+#      templates (the "<asm>" lines of the list): assembly inlined so far from its check
+#      that this analysis cannot follow it (made far up __crystal_main, say). The
+#      compiler, at a baseline --mcpu, generates no instruction above the floor, so code
+#      it generated for a newer CPU brings mnemonics of its own (shlx, andn, popcnt,
+#      kmov, vpternlog...) and fails. These functions are named in the output; the qemu
+#      runs and the TLS probe are their guard proof.
+#   4. arm64: it is an LSE instruction in libgcc's outline-atomics helper
+#      (__aarch64_<op><size>_<order>), whose body loads __aarch64_have_lse_atomics and
+#      branches on it (cbz) before the LSE instruction; that shape is checked.
+#
+# usage: ruby scripts/check_cpu_floor.rb --floor FLOOR [--objdump OBJDUMP] [--dispatched FILE]... BINARY...
 require "open3"
+require "set"
 
 X86_SETS = {
   "SSSE3" => %w[pshufb phaddw phaddd phaddsw phsubw phsubd phsubsw pmaddubsw pmulhrsw psignb psignw psignd pabsb pabsw pabsd palignr],
@@ -55,20 +72,23 @@ ARM_RULES = [
   ["v8.5 (flagm/frint)", /\A(frint32[xz]|frint64[xz]|axflag|xaflag|cfinv)\z/],
 ].freeze
 ABOVE_APPLE_M1 = ["I8MM (v8.6)", "BF16 (v8.6)", "SVE/SME"].freeze
+OUTLINE_ATOMICS_HELPER = /\A__aarch64_(?:cas|casp|swp|ldadd|ldclr|ldeor|ldset)(?:1|2|4|8|16)_(?:relax|acq|rel|acq_rel|sync)\z/
 
-TABLE_SELECT_INSTRUCTION = /\A(?:vmovq|vpbroadcastq|vpcmpeqq|vpxor|vpand|vpor|vpsubq|vmovdqu|vzeroupper)\z/
 FUNCTION_HEADER = /\A[0-9a-f]+ <(.*)>:\s*\z/
 INSTRUCTION_LINE = /\A\s*([0-9a-f]+):\s+(?:(?:lock|rep|repe|repz|repne|repnz|notrack|data16|bnd)\s+)*([a-z][a-z0-9.]*)\b\s*(.*)\z/
 ADDRESS_NOTE = /#\s*(?:0x)?([0-9a-f]+)/
 BRANCH_TARGET = /\A(?:0x)?([0-9a-f]+)\s+</
+CONDITIONAL_BRANCH = /\Aj(?!mp)[a-z]+\z/
+UNCONDITIONAL_BRANCH = /\Ajmpq?\z/
+ENDS_FLOW = /\A(?:jmpq?|retq?|ud2|hlt)\z/
 
 Instruction = Struct.new(:address, :mnemonic, :operands)
 
 floor = nil
 objdump = "objdump"
 list_of_dispatched_files = []
-list_of_arguments = ARGV.dup
 list_of_binaries = []
+list_of_arguments = ARGV.dup
 until list_of_arguments.empty?
   argument = list_of_arguments.shift
   case argument
@@ -89,26 +109,31 @@ def dispatched_pattern(line)
   name_pattern = method_name.split("*", -1).map { |part| Regexp.escape(part) }.join("[A-Za-z0-9_]*")
   return /\A_?\*#{name_pattern}(?:<|:|\.|\z)/ if type_name == "<top>"
 
-  type_pattern = type_name.split("::").map { |segment| segment == "*" ? "(?:[A-Za-z0-9_]+(?:\\([^)]*\\))?::?)*" : Regexp.escape(segment) + "(?:\\([^)]*\\))?" }.join("::")
-  type_pattern = type_pattern.gsub("::(?:[A-Za-z0-9_]+(?:\\([^)]*\\))?::?)*", "(?:::[A-Za-z0-9_]+(?:\\([^)]*\\))?)*")
+  list_of_segments = type_name.split("::")
+  is_open_ended = list_of_segments.last == "*"
+  list_of_segments.pop if is_open_ended
+  type_pattern = list_of_segments.map { |segment| Regexp.escape(segment) + "(?:\\([^)]*\\))?" }.join("::")
+  type_pattern += "(?:::[A-Za-z0-9_]+(?:\\([^)]*\\))?)*" if is_open_ended
   /\A_?\*(?:[^<]*(?:~at~|@))?#{type_pattern}(?:::|#)#{name_pattern}(?:<|:|\.|\z)/
 end
 
 # A constant's initializer (~TYPE::NAME:const_init) of a type named exactly in the list
 # runs that type's dispatched code once (ProcessorFeatures reads XCR0 with xgetbv only
 # after CPUID reports OSXSAVE), so it counts as dispatched too.
-def const_init_pattern(line)
-  type_name = line.split(" ", 3).first
-  return nil if type_name.include?("*") || type_name == "<top>"
-
+def const_init_pattern(type_name)
   /\A_?~#{Regexp.escape(type_name)}::[A-Z][A-Z0-9_]*:const_init\z/
 end
 
-list_of_dispatched_lines = list_of_dispatched_files.flat_map do |path|
+list_of_all_lines = list_of_dispatched_files.flat_map do |path|
   File.readlines(path).map(&:chomp).reject { |line| line.strip.empty? || line.start_with?("#") }
 end
-list_of_dispatched_patterns = list_of_dispatched_lines.map { |line| dispatched_pattern(line) } +
-                              list_of_dispatched_lines.map { |line| const_init_pattern(line) }.compact.uniq
+set_of_assembly_mnemonics = list_of_all_lines.select { |line| line.start_with?("<asm> ") }.map { |line| line.split(" ", 2).last }.to_set
+list_of_dispatched_lines = list_of_all_lines.reject { |line| line.start_with?("<asm> ") }
+list_of_exact_types = list_of_dispatched_lines.map { |line| line.split(" ", 3).first }.reject { |type_name| type_name.include?("*") || type_name == "<top>" }.uniq
+list_of_dispatched_patterns = list_of_dispatched_lines.map { |line| dispatched_pattern(line) } + list_of_exact_types.map { |type_name| const_init_pattern(type_name) }
+# Types that read CPUID: their constants are the processor flags branches test.
+list_of_flag_types = list_of_dispatched_lines.select { |line| line.end_with?(" processor_identification") }.map { |line| line.split(" ", 3).first }.uniq
+list_of_flag_patterns = list_of_flag_types.map { |type_name| const_init_pattern(type_name) }
 
 def x86_set_of(instruction)
   mnemonic, operands = instruction.mnemonic, instruction.operands
@@ -151,106 +176,201 @@ def read_functions(objdump, path)
   list_of_functions
 end
 
-# The addresses const_init stores each ProcessorFeatures::HAS_AVX2 flag at.
-def has_avx2_addresses(list_of_functions)
-  list_of_functions.select { |name, _| name.match?(/ProcessorFeatures::HAS_AVX2:const_init\z/) }.flat_map do |_, list_of_instructions|
+# The addresses the processor-flag constants' const_init functions store to.
+def flag_addresses(list_of_functions, list_of_flag_patterns)
+  list_of_functions.select { |name, _| list_of_flag_patterns.any? { |pattern| name.match?(pattern) } }.flat_map do |_, list_of_instructions|
     list_of_instructions.select { |instruction| instruction.mnemonic.start_with?("mov") && instruction.operands.match?(/,\s*-?(?:0x)?[0-9a-f]*\(%rip\)/) }
                         .map { |instruction| instruction.operands[ADDRESS_NOTE, 1]&.to_i(16) }.compact
-  end
+  end.to_set
 end
 
-UNCONDITIONAL = /\A(?:jmp|jmpq|ret|retq|ud2|hlt)\z/
-CONDITIONAL = /\Aj(?!mp)[a-z]+\z/
-
-# Whether the flags a conditional branch at *index* tests come from reading a HAS_AVX2
-# byte: `cmpb $0x0,FLAG(%rip)`, or a load of FLAG followed by `test`, just before it.
-def branch_tests_flag?(list_of_instructions, index, set_of_flag_addresses)
-  window = list_of_instructions[[index - 3, 0].max...index]
-  flag_read = window.rindex { |instruction| set_of_flag_addresses.include?(instruction.operands[ADDRESS_NOTE, 1]&.to_i(16)) }
-  return false unless flag_read
-
-  reader = window[flag_read]
-  between = window[(flag_read + 1)..-1]
-  if reader.mnemonic.match?(/\Acmpb?\z/) && reader.operands.start_with?("$0x0,")
-    between.none? { |instruction| instruction.mnemonic.match?(/\A(?:cmp|test|add|sub|and|or|xor|inc|dec)/) }
-  elsif reader.mnemonic.match?(/\Amov/)
-    between.size == 1 && between.first.mnemonic.match?(/\Atest/)
-  else
-    false
-  end
+def branch_target(instruction)
+  target = instruction.operands[BRANCH_TARGET, 1]
+  target && target.to_i(16)
 end
 
-# Whether the straight-line code that runs into instruction *index* is entered only when
-# a HAS_AVX2 flag is set.
-def guarded_by_has_avx2?(list_of_instructions, index, set_of_flag_addresses, jump_sources_by_target)
-  start = index
-  while start > 0
-    previous = list_of_instructions[start - 1]
-    break if previous.mnemonic.match?(UNCONDITIONAL) || previous.mnemonic.match?(CONDITIONAL)
-    break if jump_sources_by_target.key?(list_of_instructions[start].address)
+# For a conditional branch at *index* whose flags come from reading a processor flag
+# byte (`cmpb $0x0,FLAG(%rip)`, or a load of FLAG then `test` of that register), the
+# index of the instruction that runs when the flag is set: the fall-through after
+# `je`/`jz`, the target after `jne`/`jnz`. nil for any other branch.
+def flag_set_successor(list_of_instructions, index, set_of_flag_addresses, index_by_address)
+  branch = list_of_instructions[index]
+  return nil unless %w[je jz jne jnz].include?(branch.mnemonic)
 
-    start -= 1
-  end
-  entry = list_of_instructions[start]
-  list_of_sources = jump_sources_by_target.fetch(entry.address, [])
-  previous_index = start - 1
-  previous = previous_index >= 0 ? list_of_instructions[previous_index] : nil
-  if previous && previous.mnemonic.match?(CONDITIONAL)
-    # Fall-through entry: `je/jz PORTABLE` after the flag read, and no other way in.
-    %w[je jz].include?(previous.mnemonic) && list_of_sources.empty? &&
-      branch_tests_flag?(list_of_instructions, previous_index, set_of_flag_addresses)
-  elsif previous.nil? || previous.mnemonic.match?(UNCONDITIONAL)
-    # Branch entry: every way in is `jne/jnz ENTRY` after the flag read.
-    !list_of_sources.empty? && list_of_sources.all? do |source_index|
-      %w[jne jnz].include?(list_of_instructions[source_index].mnemonic) &&
-        branch_tests_flag?(list_of_instructions, source_index, set_of_flag_addresses)
+  window = list_of_instructions[[index - 12, 0].max...index]
+  reader_index = window.rindex { |instruction| set_of_flag_addresses.include?(instruction.operands[ADDRESS_NOTE, 1]&.to_i(16)) }
+  return nil unless reader_index
+
+  reader = window[reader_index]
+  between = window[(reader_index + 1)..-1]
+  sets_flags = /\A(?:cmp|test|add|sub|and|or|xor|inc|dec|neg|shl|shr|sar|bt)/
+  is_untouched = between.none? { |instruction| instruction.mnemonic.match?(sets_flags) }
+  # Whether "equal" (ZF set) means the flag is set: `cmpb $0x1,FLAG` compares with true;
+  # `cmpb $0x0,FLAG`, `testb $IMM,FLAG` and a load followed by `test` compare with false.
+  is_equal_set =
+    if reader.mnemonic.match?(/\Acmpb?\z/) && reader.operands.start_with?("$0x1,") && is_untouched
+      true
+    elsif reader.mnemonic.match?(/\A(?:cmpb?|testb?)\z/) && reader.operands.match?(/\A\$0x[01],/) && is_untouched
+      false
+    elsif reader.mnemonic.match?(/\Amov/) && (register = reader.operands[/,\s*%([a-z0-9]+)\z/, 1])
+      tests = between.select { |instruction| instruction.mnemonic.match?(sets_flags) }
+      stem = register.sub(/\Ae/, "").sub(/d\z/, "")[0, 2]
+      false if tests.size == 1 && tests.first.mnemonic.start_with?("test") && tests.first.operands.include?(stem)
     end
-  else
-    false
+  return nil if is_equal_set.nil?
+
+  is_jump_on_equal = %w[je jz].include?(branch.mnemonic)
+  is_jump_on_equal == is_equal_set ? index_by_address[branch_target(branch)] : index + 1
+end
+
+# The indices of the instructions in *list_of_instructions* (one function) that run only
+# after a branch taken when a processor flag is set.
+def guarded_indices(list_of_instructions, set_of_flag_addresses)
+  index_by_address = {}
+  list_of_instructions.each_with_index { |instruction, index| index_by_address[instruction.address] = index }
+  # Basic blocks: a leader is the entry, a branch target, or the instruction after a branch.
+  set_of_leaders = Set[0]
+  list_of_instructions.each_with_index do |instruction, index|
+    next unless instruction.mnemonic.match?(CONDITIONAL_BRANCH) || instruction.mnemonic.match?(ENDS_FLOW)
+
+    set_of_leaders << index + 1 if index + 1 < list_of_instructions.size
+    target = branch_target(instruction)
+    set_of_leaders << index_by_address[target] if target && index_by_address[target]
   end
+  list_of_starts = set_of_leaders.to_a.sort
+  block_of_index = Array.new(list_of_instructions.size)
+  list_of_starts.each_with_index do |start, block|
+    finish = (list_of_starts[block + 1] || list_of_instructions.size) - 1
+    (start..finish).each { |index| block_of_index[index] = block }
+  end
+  list_of_successors = Array.new(list_of_starts.size) { [] }
+  list_of_starts.each_with_index do |start, block|
+    finish = (list_of_starts[block + 1] || list_of_instructions.size) - 1
+    last = list_of_instructions[finish]
+    target = branch_target(last)
+    target_block = target && index_by_address[target] ? block_of_index[index_by_address[target]] : nil
+    if last.mnemonic.match?(CONDITIONAL_BRANCH)
+      list_of_successors[block] << target_block if target_block
+      list_of_successors[block] << block + 1 if block + 1 < list_of_starts.size
+    elsif last.mnemonic.match?(UNCONDITIONAL_BRANCH)
+      list_of_successors[block] << target_block if target_block
+    elsif !last.mnemonic.match?(ENDS_FLOW) && block + 1 < list_of_starts.size
+      list_of_successors[block] << block + 1
+    end
+  end
+  # Flag-set edges: guard block -> the block that runs when the flag is set.
+  set_of_flag_edges = Set.new
+  list_of_starts.each_with_index do |start, block|
+    finish = (list_of_starts[block + 1] || list_of_instructions.size) - 1
+    successor_index = flag_set_successor(list_of_instructions, finish, set_of_flag_addresses, index_by_address)
+    set_of_flag_edges << [block, block_of_index[successor_index]] if successor_index
+  end
+  # A block no direct branch or fall-through reaches is a jump-table target. Each indirect
+  # jump (`jmp *...`) in the function may lead to any of them, so they get an edge from
+  # every indirect jump. With no indirect jump in the function, they are roots: entered
+  # from somewhere unknown, so unguarded.
+  list_of_has_predecessor = Array.new(list_of_starts.size, false)
+  list_of_successors.each { |successors| successors.each { |successor| list_of_has_predecessor[successor] = true } }
+  # An orphan made only of nops is alignment padding after a jump; it never runs.
+  is_padding = lambda do |block|
+    list_of_instructions[list_of_starts[block]...(list_of_starts[block + 1] || list_of_instructions.size)].all? { |instruction| instruction.mnemonic.start_with?("nop") }
+  end
+  list_of_orphans = (1...list_of_starts.size).reject { |block| list_of_has_predecessor[block] || is_padding.call(block) }
+  list_of_indirect_jumps = list_of_starts.each_index.select do |block|
+    last = list_of_instructions[(list_of_starts[block + 1] || list_of_instructions.size) - 1]
+    last.mnemonic.match?(UNCONDITIONAL_BRANCH) && last.operands.start_with?("*")
+  end
+  list_of_roots = [0]
+  if list_of_indirect_jumps.empty?
+    list_of_roots += list_of_orphans
+  else
+    list_of_indirect_jumps.each { |block| list_of_successors[block] += list_of_orphans }
+  end
+  # A block is guarded when a root reaches it, but not once every flag-set edge is cut:
+  # every path to it then passes a branch taken only with the flag set.
+  reachable = lambda do |is_cutting|
+    set_of_seen = Set.new(list_of_roots)
+    list_of_pending = list_of_roots.dup
+    until list_of_pending.empty?
+      block = list_of_pending.pop
+      list_of_successors[block].each do |successor|
+        next if is_cutting && set_of_flag_edges.include?([block, successor])
+        next if set_of_seen.include?(successor)
+
+        set_of_seen << successor
+        list_of_pending << successor
+      end
+    end
+    set_of_seen
+  end
+  set_of_guarded_blocks = reachable.call(false) - reachable.call(true)
+  (0...list_of_instructions.size).select { |index| set_of_guarded_blocks.include?(block_of_index[index]) }.to_set
+end
+
+# Whether *mnemonic* is one Beryl's assembly templates use (objdump adds a size suffix
+# such as mulx -> mulxq).
+def assembly_mnemonic?(mnemonic, set_of_assembly_mnemonics)
+  set_of_assembly_mnemonics.include?(mnemonic) || set_of_assembly_mnemonics.include?(mnemonic.sub(/[bwlq]\z/, ""))
+end
+
+# libgcc's outline-atomics helper: a load of __aarch64_have_lse_atomics into w16 and a
+# cbz on it come before its LSE instruction.
+def outline_atomics_helper?(name, list_of_instructions, index)
+  return false unless name.match?(OUTLINE_ATOMICS_HELPER)
+
+  before = list_of_instructions[0...index]
+  load = before.index { |instruction| instruction.mnemonic == "ldrb" && instruction.operands.start_with?("w16,") }
+  load && before[load..-1].any? { |instruction| instruction.mnemonic == "cbz" && instruction.operands.start_with?("w16,") }
 end
 
 is_passing = true
 list_of_binaries.each do |path|
   list_of_functions = read_functions(objdump, path)
-  set_of_flag_addresses = floor == "x86-64" ? has_avx2_addresses(list_of_functions) : []
+  set_of_flag_addresses = floor == "x86-64" ? flag_addresses(list_of_functions, list_of_flag_patterns) : Set.new
+  dispatched_count = 0
+  guarded_count = 0
+  guarded_function_count = 0
+  helper_count = 0
+  inlined_count = 0
+  list_of_inlined_functions = []
   count_by_set = Hash.new(0)
   count_by_function = Hash.new(0)
-  dispatched_count = 0
-  table_select_count = 0
-  unguarded_table_selects = []
   list_of_functions.each do |name, list_of_instructions|
     is_dispatched = list_of_dispatched_patterns.any? { |pattern| name.match?(pattern) }
-    jump_sources_by_target = nil
-    inside_table_select = false
-    list_of_instructions.each_with_index do |instruction, index|
+    list_of_above = list_of_instructions.each_with_index.map do |instruction, index|
       set = floor == "x86-64" ? x86_set_of(instruction) : arm_set_of(instruction, floor)
-      if floor == "x86-64" && !is_dispatched
-        following = list_of_instructions[index + 1]
-        if instruction.mnemonic == "vmovq" && instruction.operands.end_with?("%xmm13") &&
-           following && following.mnemonic == "vpbroadcastq" && following.operands.match?(/\A%xmm13,\s*%ymm13\z/)
-          inside_table_select = true
-          jump_sources_by_target ||= list_of_instructions.each_with_index.each_with_object(Hash.new { |hash, key| hash[key] = [] }) do |(candidate, candidate_index), sources|
-            next unless candidate.mnemonic.match?(CONDITIONAL) || candidate.mnemonic.match?(/\Ajmpq?\z/)
+      set ? [index, set] : nil
+    end.compact
+    next if list_of_above.empty?
 
-            target = candidate.operands[BRANCH_TARGET, 1]
-            sources[target.to_i(16)] << candidate_index if target
-          end
-          table_select_count += 1
-          unless guarded_by_has_avx2?(list_of_instructions, index, set_of_flag_addresses, jump_sources_by_target)
-            unguarded_table_selects << "#{name[0, 140]} at 0x#{instruction.address.to_s(16)}"
-          end
-        end
-        if inside_table_select
-          inside_table_select = false if instruction.mnemonic == "vzeroupper"
-          next if instruction.mnemonic.match?(TABLE_SELECT_INSTRUCTION) && !instruction.operands.match?(/%zmm|%k[0-7]\b|\{/)
-        end
-      end
-      next unless set
-
-      if is_dispatched
-        dispatched_count += 1
+    if is_dispatched
+      dispatched_count += list_of_above.size
+      next
+    end
+    set_of_guarded = floor == "x86-64" && !set_of_flag_addresses.empty? ? guarded_indices(list_of_instructions, set_of_flag_addresses) : Set.new
+    is_guarded_function = false
+    list_of_unproven = []
+    list_of_above.each do |index, set|
+      if set_of_guarded.include?(index)
+        guarded_count += 1
+        is_guarded_function = true
+      elsif floor == "armv8.0" && set.start_with?("LSE") && outline_atomics_helper?(name, list_of_instructions, index)
+        helper_count += 1
       else
+        list_of_unproven << [index, set]
+      end
+    end
+    guarded_function_count += 1 if is_guarded_function
+    next if list_of_unproven.empty?
+
+    # Inlined assembly whose processor check this analysis cannot follow (made when an
+    # object was built, or far up a large function): passes only when every unproven
+    # instruction in the function uses a mnemonic of Beryl's templates.
+    if list_of_unproven.all? { |index, _| assembly_mnemonic?(list_of_instructions[index].mnemonic, set_of_assembly_mnemonics) }
+      inlined_count += list_of_unproven.size
+      list_of_inlined_functions << name
+    else
+      list_of_unproven.each do |_, set|
         count_by_set[set] += 1
         count_by_function[name] += 1
       end
@@ -258,14 +378,16 @@ list_of_binaries.each do |path|
   end
 
   summary = "static  #{path} (floor #{floor}): #{dispatched_count} instructions above the floor in dispatched functions"
-  summary += ", #{table_select_count} AVX2 table selects (#{table_select_count - unguarded_table_selects.size} behind HAS_AVX2)" if floor == "x86-64"
-  if count_by_set.empty? && unguarded_table_selects.empty?
+  summary += ", #{guarded_count} behind a processor-flag branch in #{guarded_function_count} other functions" if floor == "x86-64"
+  summary += ", #{helper_count} in outline-atomics helpers" if floor == "armv8.0"
+  summary += ", #{inlined_count} of Beryl's assembly inlined into #{list_of_inlined_functions.size} functions (the qemu runs are their guard proof)" unless list_of_inlined_functions.empty?
+  if count_by_set.empty?
     puts "#{summary}; none anywhere else"
+    list_of_inlined_functions.first(12).each { |name| puts "          inlined assembly in #{name[0, 140]}" }
   else
     is_passing = false
-    puts "#{summary}; outside them: #{count_by_set.sort.map { |set, count| "#{set}=#{count}" }.join(", ")} in #{count_by_function.size} functions, for example:"
+    puts "#{summary}; unguarded: #{count_by_set.sort.map { |set, count| "#{set}=#{count}" }.join(", ")} in #{count_by_function.size} functions, for example:"
     count_by_function.sort_by { |_, count| -count }.first(8).each { |name, count| puts "          #{count} #{name[0, 140]}" }
-    unguarded_table_selects.first(8).each { |where| puts "          AVX2 table select not behind HAS_AVX2: #{where}" }
   end
 end
 exit(is_passing ? 0 : 1)

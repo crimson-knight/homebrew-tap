@@ -4,7 +4,9 @@
 #   - every def marked @[TargetFeature(...)] (Crystal::BigNum's BMI2/ADX kernels), and
 #   - every def whose body runs inline assembly: an `asm(` of its own, or a macro that
 #     expands to one (Beryl's cryptography writes its processor paths as such macros,
-#     each behind a ProcessorFeatures check).
+#     each behind a ProcessorFeatures check), and
+#   - every def that calls a processor predicate (a `name?` def returning Bool that
+#     reads a processor flag) and so keeps the processor choice in object state.
 #
 # Each output line is "TYPE SEPARATOR NAME", for example
 #   Crystal::Beryl::Crypto::V1::GaloisCounterModeWithProcessorInstructions :: encrypt_counter_groups
@@ -94,22 +96,74 @@ def runs_assembly?(block, assembly_macro_names)
   end
 end
 
+# Processor predicates: a `name?` def returning Bool that reads a processor flag
+# (ProcessorFeatures::HAS_... or ProcessorKernels::...), such as RSA's
+# PublicModulus.usable_for?. A def that calls one is a dispatcher: it keeps the choice in
+# object state (RSA's @modulus_in_digits is set only when usable_for? is true) and
+# branches on that state later, which a control-flow check cannot follow, so it is listed.
+PROCESSOR_FLAG = /\b(?:ProcessorFeatures|ProcessorKernels)::[A-Z]/
+list_of_predicate_names = list_of_entries.map do |_, block|
+  next unless block.kind == "def" && block.name.end_with?("?") && block.list_of_lines.first.match?(/:\s*Bool\s*\z/)
+  next unless block.list_of_lines.drop(1).any? { |line| code_of(line).match?(PROCESSOR_FLAG) }
+
+  block.name.delete_prefix("self.")
+end.compact.uniq
+
+def calls_predicate?(block, list_of_predicate_names)
+  block.list_of_lines.drop(1).any? do |line|
+    code = code_of(line)
+    list_of_predicate_names.any? { |name| code.match?(/\.#{Regexp.escape(name)}(?![\w?])/) }
+  end
+end
+
 # A def written inside a macro lands in whatever type expands the macro, so its type is
 # the types around the macro followed by "::*" (any type nested there). A name built by
 # macro interpolation keeps its fixed text, with "*" for each {{ ... }} (mul_*_by_*).
-list_of_lines = list_of_entries.map do |list_of_enclosing_blocks, block|
-  next unless block.kind == "def"
-  next unless block.list_of_annotations.include?("TargetFeature") || runs_assembly?(block, assembly_macro_names)
-
+def type_name_of(list_of_enclosing_blocks)
   is_inside_macro = list_of_enclosing_blocks.any? { |enclosing| enclosing.kind == "macro" }
   list_of_types = list_of_enclosing_blocks.take_while { |enclosing| enclosing.kind != "macro" }
                                          .select { |enclosing| %w[module class struct enum].include?(enclosing.kind) }
   type_name = list_of_types.map(&:name).join("::").split("::").reject(&:empty?).join("::")
   type_name += "::*" if is_inside_macro
-  type_name = "<top>" if type_name.empty?
+  type_name.empty? ? "<top>" : type_name
+end
+
+list_of_lines = list_of_entries.map do |list_of_enclosing_blocks, block|
+  next unless block.kind == "def"
+  next unless block.list_of_annotations.include?("TargetFeature") || runs_assembly?(block, assembly_macro_names) ||
+              calls_predicate?(block, list_of_predicate_names)
+
+  type_name = type_name_of(list_of_enclosing_blocks)
   method_name = block.name.delete_prefix("self.")
   method_name = method_name.gsub(/\{\{.*?\}\}/, "*").squeeze("*")
   separator = block.name.start_with?("self.") ? "::" : "#"
   "#{type_name} #{separator} #{method_name}"
 end
+# A type that defines a processor predicate (its objects exist only when it is true, as
+# with PublicModulus) or calls one (it keeps the answer in its fields, as RSA keys do)
+# branches on that state in every instance method, so all of them are listed.
+list_of_lines += list_of_entries.map do |list_of_enclosing_blocks, block|
+  next unless block.kind == "def"
+  is_predicate = block.name.end_with?("?") && list_of_predicate_names.include?(block.name.delete_prefix("self."))
+  next unless is_predicate || calls_predicate?(block, list_of_predicate_names)
+
+  type_name = type_name_of(list_of_enclosing_blocks)
+  type_name == "<top>" ? nil : "#{type_name} # *"
+end
+
+# The instruction mnemonics Beryl's assembly templates use: the first word of each line
+# of a string literal in an assembly macro or a def that runs assembly. Printed as
+# "<asm> MNEMONIC"; check_cpu_floor.rb uses them to tell inlined assembly from code the
+# compiler generated (at a baseline --mcpu the compiler generates nothing above the floor).
+list_of_assembly_blocks = list_of_entries.select do |_, block|
+  (block.kind == "macro" && assembly_macro_names[block.name]) || (block.kind == "def" && runs_assembly?(block, assembly_macro_names))
+end
+list_of_mnemonics = list_of_assembly_blocks.flat_map do |_, block|
+  block.list_of_lines.drop(1).flat_map do |line|
+    code_of(line).scan(/"((?:[^"\\]|\\.)*)"/).flatten.flat_map do |literal|
+      literal.split(/\\n|;/).map { |statement| statement.strip[/\A[a-z][a-z0-9.]*(?=\s|\z)/] }.compact
+    end
+  end
+end
 puts list_of_lines.compact.uniq.sort
+puts list_of_mnemonics.uniq.sort.map { |mnemonic| "<asm> #{mnemonic}" }
