@@ -34,26 +34,21 @@ class Engram < Formula
     # Crystal programs trust $PWD for Dir.current; Homebrew can keep a caller's $PWD it may not read.
     ENV["PWD"] = buildpath.to_s
     ENV["CRYSTAL_CACHE_DIR"] = (buildpath/".crystal-cache").to_s
-    # A bottle runs on every machine of its architecture, so a bottle build targets the
-    # baseline CPU: crystal-alpha otherwise tunes code for the build machine
-    # (crimson-knight/crystal#125). Beryl still picks faster paths at run time.
-    ENV["CRYSTAL_OPTS"] = "--mcpu #{bottle_baseline_cpu}" if build.bottle?
     (buildpath/"lib/db").install resource("db")
     (buildpath/"lib/sqlite3").install resource("sqlite3")
 
     compiler = formula_opt_bin("crimson-knight/agent-crystal/agent-crystal")/"crystal-alpha"
-    system compiler, "build", "src/engram.cr", "-o", "engram", "--release"
+    system compiler, "build", "src/engram.cr", "-o", "engram", "--release", "--mcpu", baseline_cpu
     bin.install "engram"
   end
 
-  def bottle_baseline_cpu
-    if OS.mac?
-      "apple-m1"
-    elsif Hardware::CPU.arm?
-      "generic"
-    else
-      "x86-64"
-    end
+  # crystal-alpha tunes a build to the CPU it runs on unless --mcpu names one, so a
+  # bottle built on one runner could stop with SIGILL on an older CPU. Bottles target
+  # each platform's baseline: Apple M1 on macOS, x86-64 (v1) and ARMv8.0 on Linux.
+  def baseline_cpu
+    return "apple-m1" if OS.mac?
+
+    Hardware::CPU.arm? ? "generic" : "x86-64"
   end
 
   test do
