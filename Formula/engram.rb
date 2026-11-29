@@ -44,8 +44,17 @@ class Engram < Formula
     (buildpath/"lib/sqlite3").install resource("sqlite3")
 
     compiler = formula_opt_bin("crimson-knight/agent-crystal/agent-crystal")/"crystal-alpha"
-    system compiler, "build", "src/engram.cr", "-o", "engram", "--release"
+    system compiler, "build", "src/engram.cr", "-o", "engram", "--release", "--mcpu", baseline_cpu
     bin.install "engram"
+  end
+
+  # crystal-alpha tunes a build to the CPU it runs on unless --mcpu names one, so a
+  # bottle built on one runner could stop with SIGILL on an older CPU. Bottles target
+  # each platform's baseline: Apple M1 on macOS, x86-64 (v1) and ARMv8.0 on Linux.
+  def baseline_cpu
+    return "apple-m1" if OS.mac?
+
+    Hardware::CPU.arm? ? "generic" : "x86-64"
   end
 
   test do
