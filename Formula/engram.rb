@@ -7,18 +7,12 @@ class Engram < Formula
   license "MIT"
   # Revision 1 builds with agent-crystal and ships bottles, so `brew upgrade` replaces
   # a copy built with homebrew-core crystal.
-  revision 3
-
-  bottle do
-    root_url "https://github.com/crimson-knight/homebrew-tap/releases/download/engram-0.2.0_3"
-    rebuild 1
-    sha256 cellar: :any, arm64_tahoe: "b84c581891514e09fe77cd95d2e08296ddb3a216fc0980f8a1467f90821d3f4e"
-  end
+  revision 4
 
   # Built with the AgentC compiler. The binary links no part of it (the collector
   # is static), so the compiler is needed only to build.
-  # Built with agent-crystal 1.22.3-incremental-6 (tap commit c1f592484db8).
-  # scripts/sync_downstreams.rb in crimson-knight/homebrew-agent-crystal raises the revision when it moves.
+  # Built with agent-crystal 1.22.3-incremental-8 (tap commit f415f244e874).
+  # scripts/sync_downstreams.rb (crimson-knight/homebrew-agent-crystal) raises the revision when agent-crystal moves.
   depends_on "crimson-knight/agent-crystal/agent-crystal" => :build
   # Digest::SHA256 and the embedder's HTTPS client link libssl and libcrypto.
   depends_on "openssl@3"
