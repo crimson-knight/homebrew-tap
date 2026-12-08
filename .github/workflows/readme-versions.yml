@@ -1,0 +1,19 @@
+name: README versions
+
+# The versions the README names are the ones the formula installs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  readme-versions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check the README against the formula
+        run: scripts/check_readme_versions.sh
