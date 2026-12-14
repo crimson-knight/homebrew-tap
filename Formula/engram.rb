@@ -9,6 +9,12 @@ class Engram < Formula
   # a copy built with homebrew-core crystal.
   revision 8
 
+  bottle do
+    root_url "https://github.com/crimson-knight/homebrew-tap/releases/download/engram-0.2.0_8"
+    rebuild 1
+    sha256 cellar: :any_skip_relocation, arm64_tahoe: "63e46a035f7ad1d3c18c04ca13f5a8e85410d36c5c99a704c0322ba292540234"
+  end
+
   # Built with the AgentC compiler. The binary links no part of it (the collector
   # is static), so the compiler is needed only to build.
   # Built with agent-crystal 1.22.3-incremental-11 (tap commit bdd8c299845d).
