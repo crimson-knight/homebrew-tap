@@ -20,6 +20,9 @@ class VerifyBottleRefTest < Minitest::Test
     git("init", "-q")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.com")
+    FileUtils.mkdir_p(File.join(@dir, "Formula"))
+    FileUtils.cp(File.expand_path("../Formula/engram.rb", __dir__), File.join(@dir, "Formula"))
+    git("add", "Formula/engram.rb")
     tree = git("write-tree")
     @dispatch = git("commit-tree", tree, "-m", "Dispatch")
     @explicit = git("commit-tree", tree, "-p", @dispatch, "-m", "Caller")
@@ -53,6 +56,21 @@ class VerifyBottleRefTest < Minitest::Test
       assert status.success?, err
       assert_equal "tap is at #{expected}\n", out
       assert_equal expected, git("rev-parse", "HEAD")
+    end
+  end
+
+  def test_selected_formula_needs_no_checkout_test_file
+    out, err, status = checkout(@explicit)
+    assert status.success?, err
+    assert_equal "tap is at #{@explicit}\n", out
+    assert File.file?(File.join(@dir, "Formula/engram.rb"))
+    refute File.exist?(File.join(@dir, "test/verify_bottle_ref_test.rb"))
+    # Run any shell steps between the selected checkout and Homebrew setup.
+    first = STEPS.index { |step| step["name"] == "Check out the published tap" }
+    last = STEPS.index { |step| step["name"] == "Set up Homebrew" }
+    STEPS[(first + 1)...last].each do |step|
+      output, result = Open3.capture2e("bash", "-eo", "pipefail", "-c", step.fetch("run"), chdir: @dir)
+      assert result.success?, output
     end
   end
 
