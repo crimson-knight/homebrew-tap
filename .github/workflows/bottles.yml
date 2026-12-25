@@ -7,8 +7,9 @@ name: Bottles
 # On a pull request it stops there, so the pull request shows whether the
 # formula still bottles. Started by hand on main, it also publishes the bottle
 # as an asset of the tap release <formula>-<version>, writes the bottle block
-# (each bottle pinned by sha256) into the formula, pushes that commit to main,
-# and runs verify-bottles.yml on it:
+# (each bottle pinned by sha256) into the formula, pushes that commit to the
+# branch automation/bottles (main takes changes only through pull requests), and
+# runs verify-bottles.yml on it; a maintainer then merges that branch by pull request:
 #   gh workflow run bottles.yml -R crimson-knight/homebrew-tap --ref main
 #
 # engram builds with the AgentC compiler, agent-crystal, poured from its own
@@ -202,7 +203,10 @@ jobs:
           git commit -m "$(cat bottles/commit_message.txt)"
           # Registering the checkout as a tap repoints its origin and drops the
           # credentials checkout stored, so push to GitHub by URL with the job token.
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          # main takes changes only through pull requests, so the bottle commit goes to a
+          # branch this workflow owns, rebuilt from main on every run.
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/automation/bottles
+          echo "Bottle block is on automation/bottles; merge it by pull request." >> "$GITHUB_STEP_SUMMARY"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   verify:
